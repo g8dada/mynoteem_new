@@ -12,6 +12,7 @@ import random
 import os
 import json
 from onsets_and_frames.mel import melspectrogram
+from scipy.ndimage import gaussian_filter1d
 from datetime import datetime
 from onsets_and_frames.midi_utils import *
 from onsets_and_frames.utils import *
@@ -48,14 +49,17 @@ def _get_gt_notes_for_segment(gt_data, sid_str, seg_idx):
 def _visualize_notes(viz_dir, seg_key, history):
     """
     Piano-roll PNG, one row per epoch, stacked vertically. Overwritten each epoch.
-    Blue bars: GT notes (MIR-ST500). Red ticks: DTW-aligned pseudo-label onsets.
-    history: {epoch_tag: {'pred': [(t_sec, midi)], 'gt': [(onset_s, offset_s, midi)]}}
+    Per pitch, three stacked bars: GT (blue outline), pseudo-label = DTW-aligned MIDI (orange, upper
+    half), model transcription = what the MODEL predicts (green, lower half). The model row is what
+    test_adapter scores; the pseudo-label row is the E-step target — seeing both next to GT shows the
+    model falling below its own targets across epochs.
+    history: {epoch_tag: {'pred': [...], 'model': [...], 'gt': [(onset_s, offset_s, midi)]}}
     """
     os.makedirs(viz_dir, exist_ok=True)
     epochs = sorted(history.keys())
     n = len(epochs)
     fig, axes = plt.subplots(n, 1, figsize=(12, max(2.5 * n, 2.5)), squeeze=False)
-    fig.suptitle(f'Pseudo-labels vs GT: {seg_key}', fontweight='bold', y=1.01)
+    fig.suptitle(f'GT vs pseudo-label vs model transcription: {seg_key}', fontweight='bold', y=1.01)
 
     for row, tag in enumerate(epochs):
         ax = axes[row, 0]
@@ -63,11 +67,15 @@ def _visualize_notes(viz_dir, seg_key, history):
 
         for (onset_s, offset_s, midi) in entry['gt']:
             ax.barh(midi, max(offset_s - onset_s, 0.05), left=onset_s,
-                    height=0.7, fill=False, edgecolor='#1f77b4', linewidth=1.0)
+                    height=0.85, fill=False, edgecolor='#1f77b4', linewidth=1.0)
 
-        for (onset_s, offset_s, midi) in entry['pred']:
-            ax.barh(midi, max(offset_s - onset_s, 0.05), left=onset_s,
-                    height=0.7, color='#ff7f0e')
+        for (onset_s, offset_s, midi) in entry.get('pred', []):
+            ax.barh(midi + 0.2, max(offset_s - onset_s, 0.05), left=onset_s,
+                    height=0.35, color='#ff7f0e', alpha=0.9)
+
+        for (onset_s, offset_s, midi) in entry.get('model', []):
+            ax.barh(midi - 0.2, max(offset_s - onset_s, 0.05), left=onset_s,
+                    height=0.35, color='#2ca02c', alpha=0.8)
 
         ax.set_xlim(0, 15)
         ax.set_ylim(MIN_MIDI - 1, MAX_MIDI + 1)
@@ -83,7 +91,8 @@ def _visualize_notes(viz_dir, seg_key, history):
         if row == 0:
             ax.legend(handles=[
                 Patch(facecolor='none', edgecolor='#1f77b4', linewidth=1.0, label='GT (MIR-ST500)'),
-                Patch(facecolor='#ff7f0e', label='pseudo-label'),
+                Patch(facecolor='#ff7f0e', label='pseudo-label (E-step target)'),
+                Patch(facecolor='#2ca02c', label='model transcription'),
             ], loc='upper right', fontsize=7)
 
     plt.tight_layout()
@@ -100,19 +109,20 @@ def _visualize_diag(viz_dir, seg_key, onset_pred_pitch, aligned_onsets_pitch,
                     gate=None, prod=None, offset=None, aligned_onset_t=None,
                     onset_thr=0.3, prod_thr=0.05, offset_thr=0.5,
                     sus=None, sus_pred_chroma=None, sus_gt_chroma=None,
-                    aligned_offset_t=None, sus_thr=0.1):
+                    aligned_offset_t=None, sus_thr=0.1,
+                    unaligned_onsets_pitch=None):
     """
     Diagnostic figure saved as {seg_key}_diag_{viz_tag}.png.
     Top: chroma panels (pred / GT) + onset-probability heatmap with aligned onsets.
     When gate/prod/offset arrays are supplied (adapter), also adds:
       - sigma(onset) time-series (gate + product) with threshold lines + aligned-onset ticks
       - sigma(offset) time-series with the threshold line
-    When sus (sustain/voicing) arrays are supplied (duration-DTW diagnostic), also adds:
-      - sustain max-P(pitch) time-series with the DTW binarization threshold (sus_thr) and
-        aligned onset (^) / offset (v) ticks -> does voicing DROP between notes (clean falling
-        edges = usable offset info) or stay ~on (no offsets for any method to find)?
+    When sus_pred/gt chroma are supplied (duration-DTW diagnostic), also adds:
       - pred vs GT sustain chroma side-by-side in the compressed/binarized space the duration-DTW
         warp actually consumes -> block-structure mismatch is why the shared warp corrupts onset.
+    When unaligned_onsets_pitch is supplied, adds a bottom panel:
+      - onset count per pitch (unaligned MIDI vs DTW-aligned); identical bars == the DTW only
+        re-timed notes (content preserved); a red-shaded pitch flags an add/drop/merge.
     """
     os.makedirs(viz_dir, exist_ok=True)
     is_adapter_viz = pred_smooth is not None
@@ -130,13 +140,14 @@ def _visualize_diag(viz_dir, seg_key, onset_pred_pitch, aligned_onsets_pitch,
         chroma = [(pred_raw,  'Model onset — chroma × compressed time (peak-picked)'),
                   (label_raw, f'Unaligned MIDI — chroma × compressed time (DTW_FACTOR={DTW_FACTOR})')]
 
+    has_count = unaligned_onsets_pitch is not None
     heights = [1] * len(chroma) + [2]          # chroma rows + heatmap
     if has_probs:
         heights += [1.2, 1.2]                  # onset time-series + offset time-series
-    if has_sus:
-        heights += [1.2]                       # sustain (voicing) time-series
-        if has_sus_chroma:
-            heights += [1.4]                   # pred vs GT sustain chroma pair
+    if has_sus and has_sus_chroma:
+        heights += [1.4]                       # pred vs GT sustain chroma pair
+    if has_count:
+        heights += [1.2]                       # onset count per pitch (content-preservation)
     fig = plt.figure(figsize=(14, max(9, sum(heights) * 1.4)))
     gs = fig.add_gridspec(len(heights), 2, height_ratios=heights)
     fig.suptitle(f'{seg_key} — {viz_tag}{bon_str}', fontsize=10, fontweight='bold')
@@ -192,38 +203,38 @@ def _visualize_diag(viz_dir, seg_key, onset_pred_pitch, aligned_onsets_pitch,
         ax_off.set_xlabel('time frame', fontsize=8); ax_off.set_ylabel('probability', fontsize=7)
         ax_off.legend(fontsize=6, loc='upper right'); ax_off.tick_params(labelsize=6)
 
-    if has_sus:
-        # Sustain (voicing) over time with the duration-DTW binarization threshold, plus aligned
-        # onsets (^) and offsets (v). Offset-info diagnostic: if voicing stays above sus_thr across
-        # note boundaries (no falling edges), the sustain carries no offset information and the
-        # duration-DTW warp has nothing to pin note ends to.
-        ax_sus = fig.add_subplot(gs[r, :]); r += 1
-        ax_sus.plot(sus, color='tab:purple', lw=0.7,
-                    label=f'sustain max P(pitch)  (max {sus.max():.2f}, %>{sus_thr}={100*(sus>sus_thr).mean():.1f})')
-        ax_sus.axhline(sus_thr, color='tab:purple', ls='--', lw=0.8, label=f'DTW binarize thr {sus_thr}')
-        if aligned_onset_t is not None and len(aligned_onset_t) > 0:
-            ax_sus.scatter(aligned_onset_t, [sus_thr] * len(aligned_onset_t), marker='^',
-                           color='lime', s=20, zorder=5, label='aligned onset')
-        if aligned_offset_t is not None and len(aligned_offset_t) > 0:
-            ax_sus.scatter(aligned_offset_t, [sus_thr] * len(aligned_offset_t), marker='v',
-                           color='red', s=20, zorder=5, label='aligned offset')
-        ax_sus.set_ylim(0, 1); ax_sus.set_xlim(0, len(sus))
-        ax_sus.set_title('Sustain (voicing) over time + aligned onsets/offsets — offset-info diagnostic', fontsize=8)
-        ax_sus.set_ylabel('probability', fontsize=7); ax_sus.tick_params(labelsize=6)
-        ax_sus.legend(fontsize=6, loc='upper right')
+    if has_sus and has_sus_chroma:
+        # The sustain chroma the duration-DTW warp actually consumes: pred vs GT, side by side.
+        # Matching block structure (rising=onset, falling=offset) -> warp can read offsets;
+        # mismatch / no gaps -> the shared warp is corrupted and onset alignment degrades.
+        ax_sp = fig.add_subplot(gs[r, 0]); ax_sg = fig.add_subplot(gs[r, 1]); r += 1
+        for ax, d, title in [(ax_sp, sus_pred_chroma, 'Pred sustain chroma (frame prob, pre-binarize; DTW warps >0.1)'),
+                             (ax_sg, sus_gt_chroma, 'GT sustain chroma (duration-DTW feat)')]:
+            im = ax.imshow(d.T, aspect='auto', origin='lower', cmap='hot',
+                           vmin=0, vmax=max(d.max(), 1e-6), interpolation='nearest')
+            ax.set_title(title, fontsize=8); ax.set_ylabel('chroma bin', fontsize=7)
+            ax.set_xlabel('compressed time', fontsize=7); ax.tick_params(labelsize=6)
+            plt.colorbar(im, ax=ax, fraction=0.02, pad=0.02)
 
-        if has_sus_chroma:
-            # The sustain chroma the duration-DTW warp actually consumes: pred vs GT, side by side.
-            # Matching block structure (rising=onset, falling=offset) -> warp can read offsets;
-            # mismatch / no gaps -> the shared warp is corrupted and onset alignment degrades.
-            ax_sp = fig.add_subplot(gs[r, 0]); ax_sg = fig.add_subplot(gs[r, 1]); r += 1
-            for ax, d, title in [(ax_sp, sus_pred_chroma, 'Pred sustain chroma (duration-DTW feat)'),
-                                 (ax_sg, sus_gt_chroma, 'GT sustain chroma (duration-DTW feat)')]:
-                im = ax.imshow(d.T, aspect='auto', origin='lower', cmap='hot',
-                               vmin=0, vmax=max(d.max(), 1e-6), interpolation='nearest')
-                ax.set_title(title, fontsize=8); ax.set_ylabel('chroma bin', fontsize=7)
-                ax.set_xlabel('compressed time', fontsize=7); ax.tick_params(labelsize=6)
-                plt.colorbar(im, ax=ax, fraction=0.02, pad=0.02)
+    if has_count:
+        # Onset count per pitch: unaligned MIDI vs DTW-aligned output. Identical bars mean the
+        # DTW only re-timed notes (no add/drop/merge); a red-shaded pitch flags a count mismatch.
+        ax_cnt = fig.add_subplot(gs[r, :]); r += 1
+        un_c = unaligned_onsets_pitch.astype(bool).sum(axis=0)
+        al_c = aligned_onsets_pitch.astype(bool).sum(axis=0)
+        active = np.where((un_c > 0) | (al_c > 0))[0]
+        x = np.arange(len(active)); w = 0.4
+        ax_cnt.bar(x - w / 2, un_c[active], width=w, label='unaligned MIDI', color='tab:blue')
+        ax_cnt.bar(x + w / 2, al_c[active], width=w, label='aligned (DTW out)', color='tab:red')
+        for i, c in enumerate(active):
+            if un_c[c] != al_c[c]:
+                ax_cnt.axvspan(i - 0.5, i + 0.5, color='red', alpha=0.15)
+        ax_cnt.set_xticks(x)
+        ax_cnt.set_xticklabels([str(int(c + MIN_MIDI)) for c in active], fontsize=6, rotation=90)
+        ax_cnt.set_xlabel('MIDI pitch', fontsize=8); ax_cnt.set_ylabel('onset count', fontsize=7)
+        ax_cnt.set_title(f'onset count per pitch — identical bars = content preserved '
+                         f'(unaligned={int(un_c.sum())}, aligned={int(al_c.sum())})', fontsize=8)
+        ax_cnt.legend(fontsize=7); ax_cnt.tick_params(labelsize=6)
 
     plt.tight_layout()
     out = os.path.join(viz_dir, f'{seg_key}_diag_{viz_tag}.png')
@@ -250,6 +261,68 @@ def _atomic_torch_save(obj, path):
     tmp = f'{path}.tmp.{os.getpid()}'
     torch.save(obj, tmp)
     os.replace(tmp, path)
+
+
+def _nearest_free_frame(col, center):
+    """Frame index nearest to `center` where the per-pitch onset occupancy `col` is 0.
+
+    Used by content-preserving DTW placement (KEEP_MIDI_CONTENT=1): when two unaligned
+    onsets of the same pitch warp onto the same frame, the second is bumped to the nearest
+    free frame so the two notes stay two notes instead of merging into one. Searches
+    outward symmetrically (prefers the earlier frame on ties). Returns `center` unchanged
+    only if the whole column is occupied — impossible in practice since frames >> notes."""
+    if not col[center]:
+        return center
+    T = len(col)
+    for d in range(1, T):
+        lo = center - d
+        if lo >= 0 and not col[lo]:
+            return lo
+        hi = center + d
+        if hi < T and not col[hi]:
+            return hi
+    return center
+
+
+def _soft_dtw_path(x, y, gamma):
+    """Hard warping path (index1=x, index2=y) from a soft-DTW accumulation (pure numpy).
+
+    DTW's min recursion is replaced by soft-min_gamma (log-sum-exp): gamma->0 recovers hard DTW,
+    larger gamma regularizes the warp toward the diagonal (penalizes 'collapse many frames onto
+    one'). Matches dtw-python's defaults so gamma->0 is byte-identical to dtw(..., 'euclidean'):
+    euclidean (sqrt) local cost + the symmetric2 step pattern (diagonal weighted 2x). We backtrack
+    one hard path, so the downstream get_matches placement is unchanged. Vectorized over
+    anti-diagonals for speed. x:(n,d), y:(m,d)."""
+    n, m = len(x), len(y)
+    D = np.sqrt(((x[:, None, :] - y[None, :, :]) ** 2).sum(-1))   # (n, m) euclidean local cost
+    g = max(float(gamma), 1e-9)
+    INF = 1e18
+    R = np.full((n + 1, m + 1), INF)
+    R[0, 0] = 0.0
+    for d in range(2, n + m + 1):                           # anti-diagonal i+j=d (1-indexed grid)
+        i_lo = max(1, d - m); i_hi = min(n, d - 1)
+        if i_lo > i_hi:
+            continue
+        ii = np.arange(i_lo, i_hi + 1); jj = d - ii
+        dij = D[ii - 1, jj - 1]
+        a = R[ii - 1, jj] + dij           # vertical  (+d)
+        b = R[ii - 1, jj - 1] + 2 * dij   # diagonal  (+2d, symmetric2)
+        c = R[ii, jj - 1] + dij           # horizontal(+d)
+        mn = np.minimum(np.minimum(a, b), c)
+        R[ii, jj] = mn - g * np.log(np.exp(-(a - mn) / g) + np.exp(-(b - mn) / g) + np.exp(-(c - mn) / g))
+    i, j = n, m
+    pi, pj = [], []
+    while i > 0 and j > 0:
+        pi.append(i - 1); pj.append(j - 1)
+        dij = D[i - 1, j - 1]
+        k = int(np.argmin([R[i - 1, j] + dij, R[i - 1, j - 1] + 2 * dij, R[i, j - 1] + dij]))
+        if k == 0:
+            i -= 1
+        elif k == 1:
+            i -= 1; j -= 1
+        else:
+            j -= 1
+    return np.array(pi[::-1]), np.array(pj[::-1])
 
 
 def _precompute_pt(args):
@@ -642,7 +715,21 @@ class EMDATASET(Dataset):
         # then do the CPU-heavy DTW alignment sequentially below.  Results are
         # bit-identical to the original per-clip loop (eval mode, no_grad).
         _pred_cache = {}  # {flac: (onset_cpu (T,88), frame_cpu (T,88))}
-        if _is_adapter:
+        # Optional on-disk prediction cache (env ESTEP_PRED_CACHE). The model is frozen in the
+        # E-step-only harness, so epoch-1 predictions are identical across alignment experiments;
+        # caching them lets many DTW variants replay without re-running GPU inference. Default
+        # unset -> no caching, byte-identical to before (train.py never sets it).
+        _pc_file = os.environ.get('ESTEP_PRED_CACHE', '')
+        _pc_loaded = False
+        if _is_adapter and _pc_file and os.path.isfile(_pc_file):
+            try:
+                _pred_cache = torch.load(_pc_file)
+                _pc_loaded = True
+                print(f'[pred-cache] loaded {len(_pred_cache)} predictions from {_pc_file} (skipping inference)')
+            except Exception as _e:
+                print(f'[pred-cache] load failed ({_e}); recomputing')
+                _pred_cache = {}
+        if _is_adapter and not _pc_loaded:
             _pts_list = [(f, d) for f, d in self.pts.items()
                          if 'unaligned_label' in d]
             _ESTEP_BATCH = 16
@@ -688,6 +775,13 @@ class EMDATASET(Dataset):
                         )
                         del _a_cu, _c_cu, _o, _f
                 torch.cuda.empty_cache()
+
+            if _pc_file:   # persist predictions for replay by later alignment experiments
+                try:
+                    _atomic_torch_save(_pred_cache, _pc_file)
+                    print(f'[pred-cache] saved {len(_pred_cache)} predictions to {_pc_file}')
+                except Exception as _e:
+                    print(f'[pred-cache] save failed: {_e}')
 
             # --- Aggregate onset-gate stats over ALL clips (the representative fade signal;
             #     the 10 viz clips are only a sample). Recovered gate = max onset / max frame. ---
@@ -829,6 +923,12 @@ class EMDATASET(Dataset):
             # aligns note ends too, and offsets can be read off it (t_off_src1 below). The
             # sustain term is weighted by sustain_w relative to the onset term.
             duration_dtw = _is_adapter and os.environ.get('DURATION_DTW', '0') == '1'
+            # Content-preserving mode (KEEP_MIDI_CONTENT=1): the DTW may only RE-TIME the
+            # unaligned MIDI, never add/drop/merge notes. It disables the NEG drop and the
+            # pseudo-label add below, and bumps colliding same-pitch onsets to the nearest
+            # free frame instead of overwriting. Non-colliding clips are byte-identical to
+            # the default path. Adapter-gated; default off keeps train.py behavior unchanged.
+            keep_content = _is_adapter and os.environ.get('KEEP_MIDI_CONTENT', '0') == '1'
             onset_pred_comp = compress_time(compress_across_octave(onset_pred_np_for_dtw[:, -N_KEYS:]), DTW_FACTOR)
             onset_label_comp = compress_time(compress_across_octave(unaligned_onsets[:, -N_KEYS:]), DTW_FACTOR)
             if duration_dtw:
@@ -843,8 +943,21 @@ class EMDATASET(Dataset):
             else:
                 pred_feat, label_feat = onset_pred_comp, onset_label_comp
 
-            alignment = dtw(pred_feat, label_feat, dist_method='euclidean')
-            index1, index2 = alignment.index1, alignment.index2
+            # Alignment experiments (adapter E-step only; all default off => byte-identical, train.py safe):
+            #   LABEL_SMOOTH = Gaussian sigma (super-frames) blurring the DTW features -> softer cost.
+            #   SOFT_DTW=1   = soft-DTW accumulation (SOFT_DTW_GAMMA temperature) instead of hard DTW.
+            _lbl_smooth = float(os.environ.get('LABEL_SMOOTH', '0')) if _is_adapter else 0.0
+            if _lbl_smooth > 0:
+                pred_feat = gaussian_filter1d(pred_feat, _lbl_smooth, axis=0, mode='constant')
+                label_feat = gaussian_filter1d(label_feat, _lbl_smooth, axis=0, mode='constant')
+            if _is_adapter and os.environ.get('SOFT_DTW', '0') == '1':
+                index1, index2 = _soft_dtw_path(pred_feat, label_feat,
+                                                float(os.environ.get('SOFT_DTW_GAMMA', '1.0')))
+                dtw_norm_dist = float('nan')   # softDTW: no normalizedDistance (viz-only field)
+            else:
+                alignment = dtw(pred_feat, label_feat, dist_method='euclidean')
+                index1, index2 = alignment.index1, alignment.index2
+                dtw_norm_dist = float(alignment.normalizedDistance)
             matches1, matches2 = get_matches(index1, index2), get_matches(index2, index1)
 
             aligned_onsets = np.zeros(onset_pred_np.shape, dtype=bool)
@@ -866,7 +979,13 @@ class EMDATASET(Dataset):
 
                 t_src = max(t_sources_extended, key=lambda x: onset_pred_np[x, f]) # t_src is the most likely time in the local neighborhood for this note onset
                 f_pitch = (len(self.instruments) * N_KEYS) + (f % N_KEYS)
-                if onset_pred_np[t_src, f_pitch] < NEG: # filter negative according to pitch-only likelihood (can use f instead)
+                if keep_content:
+                    # Preserve every unaligned note: never drop on NEG, and if the peak-picked
+                    # frame is already taken by a same-pitch onset (all candidates were occupied),
+                    # snap to the nearest free frame so the two notes stay distinct.
+                    if aligned_onsets[t_src, f]:
+                        t_src = _nearest_free_frame(aligned_onsets[:, f], t_src)
+                elif onset_pred_np[t_src, f_pitch] < NEG: # filter negative according to pitch-only likelihood (can use f instead)
                     continue
                 aligned_onsets[t_src, f] = 1 # set the label
 
@@ -906,6 +1025,8 @@ class EMDATASET(Dataset):
             onset_pred_np[inactive_instruments] = 0
 
             pseudo_onsets = (onset_pred_np >= POS) & (~aligned_onsets)
+            if keep_content:  # content-preserving: no net-new notes, only the re-timed MIDI onsets
+                pseudo_onsets[:] = 0
             inst_only = len(self.instruments) * N_KEYS
             if first: # do not use pseudo labels for instruments in first labelling iteration since the model doesn't distinguish yet
                 pseudo_onsets[:, : inst_only] = 0
@@ -954,6 +1075,17 @@ class EMDATASET(Dataset):
                                 in_note = False
                         if in_note:
                             pred_notes.append((t_on / fps, len(pred_pitch) / fps, col + MIN_MIDI))
+                    # Model transcription: decode the MODEL's OWN notes (its onsets + frame-posterior
+                    # durations) so the piano-roll shows GT vs pseudo-label vs what the model predicts.
+                    model_notes = []
+                    _m_on = onset_pred_np_for_dtw[:, -N_KEYS:] if _is_adapter else (onset_pred_np[:, -N_KEYS:] >= 0.5).astype(float)
+                    _m_fr = frame_pred_np[:, -N_KEYS:]
+                    for col in range(N_KEYS):
+                        for t in np.where(_m_on[:, col] > 0)[0]:
+                            t_off = t + 1
+                            while t_off < len(_m_fr) and _m_fr[t_off, col] >= FRAME_POS:
+                                t_off += 1
+                            model_notes.append((t / fps, t_off / fps, col + MIN_MIDI))
                     if seg_key not in self._notes_history:
                         self._notes_history[seg_key] = {}
                     # --- RAW probability distributions (adapter): recompute native-head logits so
@@ -1000,10 +1132,11 @@ class EMDATASET(Dataset):
 
                     self._notes_history[seg_key][viz_tag] = {
                         'pred': pred_notes,
+                        'model': model_notes,
                         'gt': [(o, f, m) for o, f, m in gt_notes],
                         'dtw': {
                             'bon_dist': float(bon_dist),
-                            'dtw_normalized_distance': float(alignment.normalizedDistance),
+                            'dtw_normalized_distance': dtw_norm_dist,
                             'dtw_pred_frames': int(onset_pred_comp.shape[0]),
                             'dtw_label_frames': int(onset_label_comp.shape[0]),
                             'n_pred_events': int((onset_pred_np[:, -N_KEYS:] > 0).any(axis=1).sum()),
@@ -1026,11 +1159,15 @@ class EMDATASET(Dataset):
                         gate=gate_np, prod=prod_np, offset=offs_np,
                         aligned_onset_t=(_aligned_onset_t if gate_np is not None else None),
                         sus=sus_np,
-                        sus_pred_chroma=compress_time(compress_across_octave(
-                            (frame_pred_np[:, -N_KEYS:] > 0.1).astype(np.uint8)), DTW_FACTOR),
+                        # Viz only: continuous frame-prob heatmap (pre-binarize). The DTW warp
+                        # still consumes the >0.1 binarized feature built at frame_pred_comp above;
+                        # this float-preserving path feeds the plot ONLY and never the warp.
+                        sus_pred_chroma=compress_time(compress_across_octave_float(
+                            frame_pred_np[:, -N_KEYS:].astype(np.float32)), DTW_FACTOR),
                         sus_gt_chroma=compress_time(compress_across_octave(
                             unaligned_frames[:, -N_KEYS:]), DTW_FACTOR),
                         aligned_offset_t=np.where(aligned_offsets[:, -N_KEYS:].any(axis=1))[0],
+                        unaligned_onsets_pitch=unaligned_onsets[:, -N_KEYS:],
                     )
                     if notes_json_path is not None:
                         try:

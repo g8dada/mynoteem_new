@@ -65,6 +65,25 @@ def compress_time(notes, factor):
     return res
 
 
+def compress_across_octave_float(notes):
+    """Float-preserving variant of compress_across_octave (max-pool, no uint8 cast).
+
+    Used ONLY for visualization (continuous-probability heatmaps). The training/DTW
+    path uses the uint8 compress_across_octave; keep these separate so a viz change
+    can never alter the warp feature.
+    """
+    keys = (MAX_MIDI - MIN_MIDI + 1)
+    time, instruments = notes.shape[0], notes.shape[1] // keys
+    notes_reshaped = notes.reshape((time, instruments, keys))
+    notes_reshaped = notes_reshaped.max(axis=1)
+    octaves = keys // 12
+    res = np.zeros((time, 12), dtype=np.float32)
+    for i in range(octaves):
+        curr_octave = notes_reshaped[:, i * 12: (i + 1) * 12]
+        res = np.maximum(res, curr_octave)
+    return res
+
+
 def get_matches(index1, index2):
     matches = {}
     for i1, i2 in zip(index1, index2):
