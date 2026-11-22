@@ -9,6 +9,7 @@ data/
 logs/
 test_zeroshot/
 test_zeroshot_new/
+AlignmentTool/
 
 # Training run outputs (large checkpoints and MIDI alignments)
 runs/
@@ -22,3 +23,14 @@ ckpts/*.pt
 # OS junk
 .DS_Store
 Thumbs.db
+
+# --- Hakka alignment experiments (nakamura/ basic_pitch/ muscriptor/ framedtw/):
+#     push only the scripts (.py/.sh); ignore all generated outputs ---
+*.png
+*.npz
+*_viz/
+*_midi/
+*_frames/
+hakka_alignment/
+hakka_alignment_eval/
+aligned_on_f0/
