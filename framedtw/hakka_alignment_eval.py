@@ -16,10 +16,16 @@ Then mir_eval scores estimate vs reference at the same tolerances.
   worse alignment; it means the two were derived differently. Treat as its own number,
   not a drop-in comparison to basic_pitch's COn.
 
-Usage:  python hakka_alignment_eval.py
+Usage:
+  # new, per-dataset run (estimate = basic-pitch notes cached by frame_dtw_align.py):
+  python hakka_alignment_eval.py --run 261127_expert_real_10songs
+  # legacy (reads basic_pitch/hakka_alignment/*_match.txt + flat framedtw_midi/):
+  python hakka_alignment_eval.py
 Outputs: hakka_alignment_eval/{alignment_results.json, alignment_metrics.png, alignment_f1_hist.png}
+         (under runs/<run>/ in new mode)
 """
 
+import argparse
 import glob
 import json
 import os
@@ -28,6 +34,7 @@ import sys
 import pretty_midi
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+RUNS_ROOT = os.path.join(HERE, 'runs')
 BP   = '/data/hakka/mynoteem_new/basic_pitch'
 sys.path.insert(0, BP)
 from hakka_alignment_eval import parse_match, evaluate, aggregate, plot_metrics, plot_f1_hist
@@ -43,16 +50,36 @@ def aligned_from_midi(path):
 
 
 def main():
+    global FDTW_MIDI, OUT_DIR
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--run', default=None,
+                    help='Run name -> estimate from runs/<run>/bp_notes, reference from '
+                         'runs/<run>/framedtw_midi, outputs under runs/<run>/.')
+    args = ap.parse_args()
+
+    bp_notes_dir = None
+    if args.run:
+        run_dir = os.path.join(RUNS_ROOT, args.run)
+        FDTW_MIDI = os.path.join(run_dir, 'framedtw_midi')
+        OUT_DIR   = os.path.join(run_dir, 'hakka_alignment_eval')
+        bp_notes_dir = os.path.join(run_dir, 'bp_notes')
+
     os.makedirs(OUT_DIR, exist_ok=True)
     stems = sorted(os.path.basename(f)[:-4] for f in glob.glob(os.path.join(FDTW_MIDI, '*.mid')))
 
     per_verse = {}
     print(f"{'verse':10}{'COn_F1':>8}{'COnP_F1':>9}{'COnPOff_F1':>11}  {'#est':>4} {'#ref':>4}")
     for stem in stems:
-        mp = os.path.join(BP_ALIGN, f'{stem}_match.txt')
-        if not os.path.isfile(mp):
-            continue
-        est, _ = parse_match(mp)                                 # basic-pitch transcription
+        if bp_notes_dir:                                        # new mode: cached bp note events
+            bp = os.path.join(bp_notes_dir, f'{stem}.json')
+            if not os.path.isfile(bp):
+                continue
+            est = [tuple(n) for n in json.load(open(bp))]
+        else:                                                   # legacy: Nakamura _match.txt
+            mp = os.path.join(BP_ALIGN, f'{stem}_match.txt')
+            if not os.path.isfile(mp):
+                continue
+            est, _ = parse_match(mp)
         ref = aligned_from_midi(os.path.join(FDTW_MIDI, f'{stem}.mid'))  # frame-DTW score
         res = evaluate(est, ref)
         per_verse[stem] = res
