@@ -43,6 +43,12 @@ def config():
     DURATION_DTW   = int(os.environ.get('DURATION_DTW', 0))        # 1 = duration-aware DTW offsets (adapter only)
     DURATION_DTW_W = float(os.environ.get('DURATION_DTW_W', 0.5))  # sustain weight in the DTW feature (adapter only)
 
+    # (B) basic-pitch E-step: dir of precomputed basic-pitch posteriorgrams (from
+    # basic_pitch/precompute_noteem_frames.py). When set, the E-step aligns labels against
+    # basic-pitch's per-pitch onset/frame maps instead of the trainable model. Non-adapter
+    # only; '' = off (byte-identical to before). See dataset.update_pts.
+    BASIC_PITCH_ESTEP = os.environ.get('BASIC_PITCH_ESTEP', '')
+
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     checkpoint_interval = 1 # how often to save checkpoint
     batch_size = 8
@@ -60,7 +66,8 @@ def config():
 @ex.automain
 def train(logdir, device, iterations, checkpoint_interval, batch_size, sequence_length, learning_rate, learning_rate_decay_steps,
           clip_gradient_norm, epochs, transcriber_ckpt, multi_ckpt, adapter_mode, visualize, gt_json_path, max_groups,
-          random_seed, ONSET_ONLY, USE_FOCAL, POS_WEIGHT, FOCAL_ALPHA, DURATION_DTW, DURATION_DTW_W):
+          random_seed, ONSET_ONLY, USE_FOCAL, POS_WEIGHT, FOCAL_ALPHA, DURATION_DTW, DURATION_DTW_W,
+          BASIC_PITCH_ESTEP):
 
     print_config(ex.current_run)
     os.makedirs(logdir, exist_ok=True)
@@ -83,6 +90,11 @@ def train(logdir, device, iterations, checkpoint_interval, batch_size, sequence_
     os.environ['FOCAL_ALPHA']    = str(FOCAL_ALPHA)
     os.environ['DURATION_DTW']   = str(DURATION_DTW)
     os.environ['DURATION_DTW_W'] = str(DURATION_DTW_W)
+    os.environ['BASIC_PITCH_ESTEP'] = str(BASIC_PITCH_ESTEP)
+    if BASIC_PITCH_ESTEP and not adapter_mode:
+        print(f'[basic-pitch E-step] enabled; posteriorgrams from {BASIC_PITCH_ESTEP}')
+    elif BASIC_PITCH_ESTEP and adapter_mode:
+        print('[basic-pitch E-step] BASIC_PITCH_ESTEP set but adapter_mode=True -> ignored (non-adapter only)')
     print(f'[adapter knobs] ONSET_ONLY={ONSET_ONLY} USE_FOCAL={USE_FOCAL} POS_WEIGHT={POS_WEIGHT} '
           f'FOCAL_ALPHA={FOCAL_ALPHA} DURATION_DTW={DURATION_DTW} DURATION_DTW_W={DURATION_DTW_W}')
 

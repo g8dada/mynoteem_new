@@ -217,7 +217,9 @@ for mxl in tqdm(os.listdir(target_dir), desc="Converting mxl to xml sentence....
     # if mxl.startswith('1_'):
     mxl_file = os.path.join(target_dir, mxl)
     
-    if mxl.startswith('6_'):
-        split_single_mxl(mxl_file, destination, min_rest_measures=3)
-    else:
-        split_single_mxl(mxl_file, destination, min_rest_measures=4)
+    # if mxl.startswith('6_'):
+    #     split_single_mxl(mxl_file, destination, min_rest_measures=3)
+    # else:
+    #     split_single_mxl(mxl_file, destination, min_rest_measures=4)
+    
+    split_single_mxl(mxl_file, destination, min_rest_measures=4)

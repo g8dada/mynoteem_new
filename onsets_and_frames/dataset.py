@@ -354,6 +354,42 @@ def _precompute_pt(args):
 _CQT_RATIO = 44100 / (SAMPLE_RATE * 1024)  # ≈ 0.002693 CQT frames per 16 kHz sample
 
 
+def _load_basic_pitch_pred(bp_dir, flac, n_instruments, t_mel):
+    """(B) Load a precomputed basic-pitch posteriorgram for one #0 clip, shaped like the
+    trainable model's E-step output so the existing DTW alignment runs unchanged.
+
+    basic-pitch emits per-pitch-per-frame `note` and `onset` maps over the SAME 88 keys
+    (MIDI 21-108) as OnsetsAndFrames, at ~86 fps. We interpolate both to the pipeline mel
+    grid (t_mel frames) and drop the 88-key onset into the pitch-only (last N_KEYS) block
+    of a zero (t_mel, N_KEYS*(n_instruments+1)) onset tensor; frame stays 88-wide (the
+    non-adapter path reads frame via [:, -N_KEYS:], i.e. the whole thing).
+
+    Cache is produced by basic_pitch/precompute_noteem_frames.py and keyed by the clip
+    stem ('<group>#0'). Returns (onset_pred, frame_pred) float tensors, or None if there
+    is no cache for this clip (caller then falls back to model inference).
+    """
+    stem = os.path.basename(flac).rsplit('.', 1)[0]      # '<group>#0'
+    path = os.path.join(bp_dir, stem + '.npz')
+    if not os.path.isfile(path):
+        return None
+    with np.load(path) as npz:
+        note = npz['note'].astype(np.float32)            # (T_bp, 88) frame posterior
+        onset = npz['onset'].astype(np.float32)          # (T_bp, 88) onset posterior
+
+    def _interp_time(x):                                  # (T_bp, 88) -> (t_mel, 88)
+        xt = torch.from_numpy(x).T.unsqueeze(0)          # (1, 88, T_bp)
+        xt = torch.nn.functional.interpolate(
+            xt, size=t_mel, mode='linear', align_corners=False)
+        return xt.squeeze(0).T.contiguous()              # (t_mel, 88)
+
+    frame_pred = _interp_time(note)                      # (t_mel, 88)
+    onset_88 = _interp_time(onset)                       # (t_mel, 88)
+    total_cols = (n_instruments + 1) * N_KEYS
+    onset_pred = torch.zeros(t_mel, total_cols, dtype=torch.float32)
+    onset_pred[:, -N_KEYS:] = onset_88                   # pitch-only block; instrument blocks stay 0
+    return onset_pred, frame_pred
+
+
 class EMDATASET(Dataset):
     def __init__(self,
                  audio_path='NoteEM_audio',
@@ -695,6 +731,20 @@ class EMDATASET(Dataset):
         _inner = transcriber.module if isinstance(transcriber, DataParallel) else transcriber
         _is_adapter = isinstance(_inner, AMTAdapter)
 
+        # --- (B) basic-pitch E-step ------------------------------------------
+        # When BASIC_PITCH_ESTEP points at a precomputed-posteriorgram dir, use basic-pitch's
+        # per-pitch-per-frame onset/frame maps as the DTW alignment source instead of the
+        # trainable model's output. basic-pitch speaks the SAME 88-key per-pitch language as
+        # OnsetsAndFrames, so this runs through the NON-adapter decode path only; adapter_mode
+        # keeps its own AST E-step. Default off -> both existing modes byte-identical.
+        _bp_dir = os.environ.get('BASIC_PITCH_ESTEP', '')
+        _bp_estep = bool(_bp_dir) and not _is_adapter
+        if _bp_dir and _is_adapter:
+            print('[basic-pitch E-step] ignored: BASIC_PITCH_ESTEP is non-adapter only '
+                  '(adapter_mode=True uses its own AST E-step).')
+        elif _bp_estep:
+            print(f'[basic-pitch E-step] using precomputed posteriorgrams from {_bp_dir}')
+
         # The E-step is pure inference, so force the model into eval() mode:
         #   - BatchNorm then normalises with the pretrained running_mean/var instead
         #     of per-batch statistics. In train() mode the adapter's EffNet BN layers
@@ -814,7 +864,26 @@ class EMDATASET(Dataset):
         for flac, data in self.pts.items():
             if 'unaligned_label' not in data:
                 continue
-            if _is_adapter and flac in _pred_cache:
+            _bp_pred = None
+            if _bp_estep:
+                # (B) Use basic-pitch's cached posteriorgram as the alignment source. No
+                # trainable-model inference runs in the E-step; the model is only updated
+                # in the M-step. Falls back to model inference if a clip has no cache.
+                _t_mel = (len(data['audio']) - 1) // HOP_LENGTH + 1
+                _bp_pred = _load_basic_pitch_pred(_bp_dir, flac, len(self.instruments), _t_mel)
+                if _bp_pred is None:
+                    print(f'[basic-pitch E-step] no cache for {os.path.basename(flac)}; '
+                          f'falling back to model inference')
+            if _bp_pred is not None:
+                onset_pred, frame_pred = _bp_pred   # (T_mel, N_KEYS*(n_inst+1)), (T_mel, 88)
+                # basic-pitch has no velocity head. Use zeros at the ONSET width
+                # (N_KEYS*(n_inst+1)), not frame width (88): the non-adapter velocity head
+                # outputs onset width, and data['velocity'] must match it for the M-step
+                # reshape. (velocity_pred=None -> zeros(frame.shape) would be 88-wide and
+                # mismatch when n_inst>0. Velocity is frozen in non-adapter mode anyway.)
+                velocity_pred = torch.zeros_like(onset_pred)
+                audio_inp = None
+            elif _is_adapter and flac in _pred_cache:
                 # Fast path: use pre-computed predictions from the batched phase.
                 onset_pred = _pred_cache[flac][0]   # (T_mel, 88) CPU
                 frame_pred = _pred_cache[flac][1]   # (T_mel, 88) CPU
