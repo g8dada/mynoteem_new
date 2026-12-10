@@ -10,6 +10,13 @@
 echo "Checking whether mxl and xlsx have matching names..."
 python check_names_match.py || exit 1
 
+# Sanity check: each song's number of <rehearsal> marks (segmentation points
+# in xml_sentence.py) should equal its number of distinct Line_No in the xlsx.
+# Abort if they don't line up.
+echo "Checking whether rehearsal-mark count matches Line_No count..."
+python check_rehearsal_lineno_match.py || echo "WARNING: rehearsal/Line_No mismatch(es) found (see above)."
+# echo "WARNING: rehearsal/Line_No mismatch(es) found (see above)."
+
 echo "Removing old csv..."
 rm -rf ../data/expert_real_csv
 

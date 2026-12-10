@@ -37,3 +37,21 @@ aligned_on_f0/
 
 hakka/data
 hakka/noteem
+
+# --- 261208 E-step experiments (hakka/estep_exp/): push scripts only ---
+hakka/estep_exp/cache/
+node_modules/
+
+# Large / generated artifacts anywhere in the repo
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.log
+*.pptx
+*.pdf
+*.wav
+*.mp3
+*.flac
+*.mid
+*.midi

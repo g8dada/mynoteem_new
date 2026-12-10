@@ -87,7 +87,7 @@ def slice_xml_by_rests(xml_path, output_dir, min_rest_measures=4):
         print(f"Saved: {out_path} (Measures: {len(measure_list)})")
 
 
-def split_single_mxl(mxl_file_path, output_root_dir, min_rest_measures=8):
+def split_single_mxl(mxl_file_path, output_root_dir, min_rest_measures=None):
     """
     Takes one .mxl file and splits it into segments based on rests.
     """
@@ -124,18 +124,57 @@ def _is_alternating_parts(score):
 
 
 def _merge_alternating_parts(score):
-    """For each measure number, keep the measure from whichever part has notes."""
-    by_number = {}
+    """For each measure number, keep the measure from whichever part has notes,
+    but preserve any <rehearsal> mark for that measure number. Rehearsal marks
+    may live on a different part than the notes (e.g. all marks on part 0 while
+    the notes alternate between parts); without this, the mark would be dropped
+    together with the note-less measure that carried it and the segment boundary
+    would be lost."""
+    chosen = {}   # measure number -> measure we output (the one with notes)
+    marks = {}    # measure number -> a RehearsalMark seen on any part
     for part in score.parts:
         for m in part.getElementsByClass('Measure'):
-            if m.number not in by_number or len(m.notes) > 0:
-                by_number[m.number] = m
-    return [by_number[n] for n in sorted(by_number.keys())]
+            if m.number not in chosen or len(m.notes) > 0:
+                chosen[m.number] = m
+            rms = m.getElementsByClass(music21.expressions.RehearsalMark)
+            if rms and m.number not in marks:
+                marks[m.number] = rms[0]
+
+    result = []
+    for n in sorted(chosen.keys()):
+        m = chosen[n]
+        # Graft the mark onto the chosen measure if it lost its own.
+        if n in marks and not _has_rehearsal_mark(m):
+            m = copy.deepcopy(m)
+            m.insert(0, copy.deepcopy(marks[n]))
+        result.append(m)
+    return result
 
 
-def _process_score_to_segments(score, output_dir, min_rest_measures):
+def _has_rehearsal_mark(measure):
+    """Return True if the measure carries a <rehearsal> mark."""
+    return len(measure.getElementsByClass(music21.expressions.RehearsalMark)) > 0
+
+
+def _rehearsal_number(measure_list):
+    """Return the <rehearsal> mark content of the segment's first measure as an
+    int, or None if it's missing / not an integer. This is used to number the
+    output verse files so verse_NN stays aligned with Line_No even when a
+    note-less segment is skipped."""
+    for m in measure_list:
+        marks = m.getElementsByClass(music21.expressions.RehearsalMark)
+        if marks:
+            content = str(marks[0].content).strip()
+            return int(content) if content.isdigit() else None
+    return None
+
+
+def _process_score_to_segments(score, output_dir, min_rest_measures=None):
     # This is the logic from your slice_xml_by_rests,
     # but modified to take a score object instead of a path.
+    # Segmentation is driven by <rehearsal> marks: each rehearsal mark
+    # starts a new segment (min_rest_measures is kept only for signature
+    # compatibility and is unused).
     if len(score.parts) > 1 and _is_alternating_parts(score):
         measures = _merge_alternating_parts(score)
     else:
@@ -143,37 +182,33 @@ def _process_score_to_segments(score, output_dir, min_rest_measures):
 
     segments = []
     current_segment = []
-    rest_counter = 0
-    
+
     for m in measures:
-        has_notes = len(m.notes) > 0
-        if has_notes:
-            if rest_counter >= min_rest_measures and current_segment:
-                segments.append(current_segment)
-                current_segment = []
-            rest_counter = 0
-            current_segment.append(m)
-        else:
-            rest_counter += 1
-            if rest_counter < min_rest_measures:
-                current_segment.append(m)
+        # A rehearsal mark marks the start of a new segment.
+        if _has_rehearsal_mark(m) and current_segment:
+            segments.append(current_segment)
+            current_segment = []
+        current_segment.append(m)
 
     if current_segment:
         segments.append(current_segment)
 
-    original_metadata = score.metadata 
-    
-    saved_count = 0
-    
+    original_metadata = score.metadata
+
     for i, measure_list in enumerate(segments):
-        
+
         has_any_notes = any(len(m.notes) > 0 for m in measure_list)
         if not has_any_notes:
             print(f"Skipping empty segment {i+1}")
             continue
-        
-        saved_count += 1
-        
+
+        # Number each verse by its rehearsal-mark number so verse_NN stays
+        # aligned with Line_No even when earlier (note-less) segments are
+        # skipped. Fall back to the segment index if the mark isn't numeric.
+        verse_no = _rehearsal_number(measure_list)
+        if verse_no is None:
+            verse_no = i + 1
+
         new_score = music21.stream.Score()
         if original_metadata:
             new_score.insert(0, copy.deepcopy(original_metadata))
@@ -181,8 +216,8 @@ def _process_score_to_segments(score, output_dir, min_rest_measures):
         for m in measure_list:
             new_part.append(copy.deepcopy(m))
         new_score.insert(0, new_part)
-        
-        out_name = f"verse_{saved_count:02d}.xml"
+
+        out_name = f"verse_{verse_no:02d}.xml"
         # out_path = os.path.join(output_dir, out_name)
         out_path = f"{output_dir}_{out_name}"
         new_score.write('musicxml', fp=out_path)
@@ -217,9 +252,5 @@ for mxl in tqdm(os.listdir(target_dir), desc="Converting mxl to xml sentence....
     # if mxl.startswith('1_'):
     mxl_file = os.path.join(target_dir, mxl)
     
-    # if mxl.startswith('6_'):
-    #     split_single_mxl(mxl_file, destination, min_rest_measures=3)
-    # else:
-    #     split_single_mxl(mxl_file, destination, min_rest_measures=4)
-    
-    split_single_mxl(mxl_file, destination, min_rest_measures=4)
+    # Segments are now split at each <rehearsal> mark in the XML.
+    split_single_mxl(mxl_file, destination)
