@@ -27,7 +27,7 @@ from frame_dtw_align import parse_score_xml, discover_stems, stem_to_wav  # noqa
 
 AUDIO_ROOT = os.path.join(ROOT, 'hakka', 'data', 'wav_sentence_first_10_songs')
 XML_DIR = os.path.join(ROOT, 'hakka', 'data', 'expert_real_xml')
-MAN_DIR = '/data/hakka/data_prep/csv_lyrics_wav/1_33-2HL-212B勸賭歌'
+MAN_DIR = os.path.join(ROOT, 'hakka', 'data', 'csv_manual_ground_truth', '1_33-2HL-212B勸賭歌')   # certified GT (12-11)
 HCQT_DIR = os.path.join(ROOT, 'hakka', 'bp_hcqt_cache')
 CACHE = os.path.join(ROOT, 'hakka', 'estep_exp', 'cache')
 F0_DIR = os.path.join(CACHE, 'f0')
