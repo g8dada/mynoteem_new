@@ -55,3 +55,9 @@ node_modules/
 *.flac
 *.mid
 *.midi
+
+# --- 261211 experiment series (hakka/exp261211/): push scripts only ---
+#     outputs + REPORT.md live in runs/261211_exp/ (already ignored by runs/);
+#     feature caches (contour, CREPE-full, PESTO) in hakka/estep_exp/cache/ (already ignored)
+hakka/exp261211/third_party/
+hakka/exp261211/**/*.json
