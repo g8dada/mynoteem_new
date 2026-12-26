@@ -61,3 +61,10 @@ node_modules/
 #     feature caches (contour, CREPE-full, PESTO) in hakka/estep_exp/cache/ (already ignored)
 hakka/exp261211/third_party/
 hakka/exp261211/**/*.json
+
+# --- 261221 attention series (hakka/exp261221/): push scripts only ---
+#     hakka/data_261221/ is a derived copy of hakka/data (rebuild: build_dataset.py -> octave_fix.py -> cache_bp.py);
+#     keep only the split/octave records. Outputs + REPORT.md live in runs/261221_attention/ (ignored by runs/)
+hakka/data_261221/*
+!hakka/data_261221/manifest.csv
+!hakka/data_261221/octave_log.csv
